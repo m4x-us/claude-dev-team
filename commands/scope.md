@@ -60,7 +60,6 @@ sms         apps/web/src/app/dashboard/texts
 
 cms         apps/web/src/app/dashboard/website
             apps/web/src/app/api/cms
-            packages/ordinatio-cms
 
 agents      RETIRED
             # Superseded by alfred (2026-08-14): former paths

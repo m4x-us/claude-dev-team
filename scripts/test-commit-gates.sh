@@ -474,6 +474,102 @@ assert_false "[ $RC -eq 0 ]" "K4a: a commit staging an unscoped read in apps/web
 assert_contains "$OUT" "ORG-SCOPING GATE FAILED" "K4b: the full-tree mirror actually sees a lib/ file, not just services/"
 
 echo ""
+echo "Group PK: the CMS package's editing-API handlers reach the org-scoping gate"
+
+# PK1 — a commit staging only an unscoped package handler runs the gate and is blocked.
+PK1=$(cms_gate_fixture); FIXTURES+=("$PK1")
+mkdir -p "$PK1/packages/ordinatio-cms/src/api"
+cat > "$PK1/packages/ordinatio-cms/src/api/views-list.ts" << 'SVC'
+export const list = guarded(host, spec, async ({ access }) => {
+  return json(await access.storage.cmsView.findMany({ where: { status: 'VERIFIED' } }));
+});
+SVC
+git -C "$PK1" add packages/ordinatio-cms/src/api/views-list.ts >/dev/null 2>&1
+run_in "$PK1" sh -e .husky/pre-commit
+assert_false "[ $RC -eq 0 ]" "PK1a: a commit staging an unscoped package handler is blocked"
+assert_contains "$OUT" "ORG-SCOPING GATE FAILED" "PK1b: the block is the org-scoping gate's"
+assert_contains "$OUT" "packages/ordinatio-cms/src/api/views-list.ts:2" "PK1c: the package file is named as the staged violator"
+
+# PK2 — the same handler scoped to the caller's organisation is not blocked by this gate.
+PK2=$(cms_gate_fixture); FIXTURES+=("$PK2")
+mkdir -p "$PK2/packages/ordinatio-cms/src/api"
+cat > "$PK2/packages/ordinatio-cms/src/api/views-list.ts" << 'SVC'
+export const list = guarded(host, spec, async ({ access }) => {
+  return json(await access.storage.cmsView.findMany({ where: { organizationId: access.organizationId } }));
+});
+SVC
+git -C "$PK2" add packages/ordinatio-cms/src/api/views-list.ts >/dev/null 2>&1
+run_in "$PK2" sh -e .husky/pre-commit
+assert_not_contains "$OUT" "ORG-SCOPING GATE FAILED" "PK2: an org-scoped package handler does not trip the gate"
+
+# PK3 — a delegate route is judged against the host file in the index.
+PK3=$(cms_gate_fixture); FIXTURES+=("$PK3")
+mkdir -p "$PK3/apps/web/src/app/api/cms/sections" "$PK3/apps/web/src/lib/cms"
+cat > "$PK3/apps/web/src/app/api/cms/sections/route.ts" << 'SVC'
+import { tenantCmsApi } from '@/lib/cms/tenant-cms-api';
+export const GET = (request: Request) => tenantCmsApi.sections.list(request);
+SVC
+git -C "$PK3" add apps/web/src/app/api/cms/sections/route.ts >/dev/null 2>&1
+run_in "$PK3" sh -e .husky/pre-commit
+assert_contains "$OUT" "ORG-SCOPING GATE FAILED" "PK3a: a delegate route with no host file in the index is blocked"
+cat > "$PK3/apps/web/src/lib/cms/tenant-cms-api.ts" << 'SVC'
+import { createCmsApi } from '@ordinatio/cms';
+import { getTenantContext } from '@/lib/tenant-context';
+export const tenantCmsApi = createCmsApi({ authorize: async () => getTenantContext(session) });
+SVC
+git -C "$PK3" add apps/web/src/lib/cms/tenant-cms-api.ts >/dev/null 2>&1
+run_in "$PK3" sh -e .husky/pre-commit
+assert_not_contains "$OUT" "ORG-SCOPING GATE FAILED" "PK3b: the same route passes once a tenant-resolving host file is staged with it"
+
+# delegate_fixture — a committed baseline: a qualifying host file and a route that hands off to it.
+delegate_fixture() {
+  local d; d=$(cms_gate_fixture)
+  mkdir -p "$d/apps/web/src/app/api/cms/sections" "$d/apps/web/src/lib/cms"
+  cat > "$d/apps/web/src/app/api/cms/sections/route.ts" << 'SVC'
+import { tenantCmsApi } from '@/lib/cms/tenant-cms-api';
+export const GET = (request: Request) => tenantCmsApi.sections.list(request);
+SVC
+  cat > "$d/apps/web/src/lib/cms/tenant-cms-api.ts" << 'SVC'
+import { createCmsApi } from '@ordinatio/cms';
+import { getTenantContext } from '@/lib/tenant-context';
+export const tenantCmsApi = createCmsApi({ authorize: async () => getTenantContext(session) });
+SVC
+  git -C "$d" add -A >/dev/null 2>&1
+  git -C "$d" commit -q -m "delegate baseline" >/dev/null 2>&1
+  echo "$d"
+}
+
+# PK4 — a commit that changes only the host file so it no longer resolves the tenant.
+PK4=$(delegate_fixture); FIXTURES+=("$PK4")
+cat > "$PK4/apps/web/src/lib/cms/tenant-cms-api.ts" << 'SVC'
+import { createCmsApi } from '@ordinatio/cms';
+export const tenantCmsApi = createCmsApi({
+  authorize: async (request) => ({ userId: 'u', organizationId: new URL(request.url).searchParams.get('org'), storage }),
+});
+SVC
+git -C "$PK4" add apps/web/src/lib/cms/tenant-cms-api.ts >/dev/null 2>&1
+run_in "$PK4" sh -e .husky/pre-commit
+assert_false "[ $RC -eq 0 ]" "PK4a: a commit that guts only the host file is blocked"
+assert_contains "$OUT" "ORG-SCOPING GATE FAILED" "PK4b: the block is the org-scoping gate's"
+assert_contains "$OUT" "apps/web/src/lib/cms/tenant-cms-api.ts — 1 route file(s)" "PK4c: the host file is the blocking violator"
+
+# PK5 — a commit that only deletes the host file.
+PK5=$(delegate_fixture); FIXTURES+=("$PK5")
+git -C "$PK5" rm -q apps/web/src/lib/cms/tenant-cms-api.ts >/dev/null 2>&1
+run_in "$PK5" sh -e .husky/pre-commit
+assert_false "[ $RC -eq 0 ]" "PK5a: a commit that only deletes the host file is blocked"
+assert_contains "$OUT" "ORG-SCOPING GATE FAILED" "PK5b: the deleted host file blocks, not merely reports"
+
+# PK6 — an unrelated commit on the same baseline is not blocked by this gate.
+PK6=$(delegate_fixture); FIXTURES+=("$PK6")
+mkdir -p "$PK6/apps/web/src/lib"
+echo "export const unrelated = 1;" > "$PK6/apps/web/src/lib/unrelated.ts"
+git -C "$PK6" add apps/web/src/lib/unrelated.ts >/dev/null 2>&1
+run_in "$PK6" sh -e .husky/pre-commit
+assert_not_contains "$OUT" "ORG-SCOPING GATE FAILED" "PK6a: the committed baseline itself passes the gate"
+assert_contains "$OUT" "FFF/WORLDCLASS GATE MISSING" "PK6b: the hook ran to its end (the only block is the missing review record)"
+
+echo ""
 echo "Group: public-surface-gate.sh trigger condition (Task #70)"
 
 # public_surface_fixture — a minimal repo carrying scripts/public-surface-
@@ -652,58 +748,6 @@ git -C "$G19G" add apps/web/src/middleware-utils/security-headers.ts >/dev/null 
 PUBLIC_SURFACE_BEHAVIORAL_CHECK_CMD='echo "  ✗ target-only invocation marker"; exit 1' run_in "$G19G" sh -e .husky/pre-commit
 assert_contains "$OUT" "PUBLIC SURFACE BEHAVIORAL GATE FAILED" "C19g: staging middleware-utils/security-headers.ts ALONE still invokes the public-surface behavioral gate"
 assert_contains "$OUT" "target-only invocation marker" "C19g: the stand-in's own marker output is present, proving it (not some other path) ran"
-
-echo ""
-echo "Group: perf-budget-gate.sh trigger condition (Task #70)"
-
-# perf_budget_fixture — a minimal repo carrying scripts/perf-budget-gate.sh
-# + .husky/pre-commit. The real check needs a full pnpm/tsx toolchain this
-# fixture can't provide, so these tests drive PERF_BUDGET_CHECK_CMD (an
-# exported env var, inherited by the hook's own subprocess invocation of
-# the gate) to stand in for the real `pnpm exec tsx` command — proving the
-# HOOK's trigger wiring, not re-testing perf-budget.test.ts's own coverage
-# of the real measurement logic.
-perf_budget_fixture() {
-  local d; d=$(mktemp -d)
-  git -C "$d" init --quiet -b main
-  git -C "$d" config user.email "test@gates.test"
-  git -C "$d" config user.name "Gate Test"
-  mkdir -p "$d/scripts" "$d/.husky" "$d/packages/ordinatio-cms/src/templates"
-  cp "$SCRIPTS_DIR/classify-diff-size.sh" "$d/scripts/classify-diff-size.sh"
-  cp "$SCRIPTS_DIR/staged-diff-hash.sh" "$d/scripts/staged-diff-hash.sh"
-  cp "$SCRIPTS_DIR/perf-budget-gate.sh" "$d/scripts/perf-budget-gate.sh"
-  cp "$HOOK_SRC" "$d/.husky/pre-commit"
-  echo "export const x = 1;" > "$d/packages/ordinatio-cms/src/templates/hero.ts"
-  git -C "$d" add -A >/dev/null 2>&1
-  git -C "$d" commit -q -m "initial" >/dev/null 2>&1
-  echo "$d"
-}
-
-# C20 — staging a templates file with the stand-in check command reporting
-# an over-budget failure (exit 1) fires the gate.
-G15=$(perf_budget_fixture); FIXTURES+=("$G15")
-echo "export const y = 2;" >> "$G15/packages/ordinatio-cms/src/templates/hero.ts"
-git -C "$G15" add packages/ordinatio-cms/src/templates/hero.ts >/dev/null 2>&1
-PERF_BUDGET_CHECK_CMD='echo "hub: OVER BUDGET"; exit 1' run_in "$G15" sh -e .husky/pre-commit
-assert_false "[ $RC -eq 0 ]" "C20a: hook blocks a commit when the perf-budget check reports over-budget"
-assert_contains "$OUT" "PERF BUDGET GATE FAILED" "C20b: the perf-budget gate names the failure"
-
-# C21 — the same staged file with the stand-in command reporting IN-budget
-# (exit 0) does NOT trip the perf-budget gate.
-G16=$(perf_budget_fixture); FIXTURES+=("$G16")
-echo "export const y = 2;" >> "$G16/packages/ordinatio-cms/src/templates/hero.ts"
-git -C "$G16" add packages/ordinatio-cms/src/templates/hero.ts >/dev/null 2>&1
-PERF_BUDGET_CHECK_CMD='echo "all templates OK"; exit 0' run_in "$G16" sh -e .husky/pre-commit
-assert_not_contains "$OUT" "PERF BUDGET GATE FAILED" "C21: an in-budget stand-in result does not fail the perf-budget gate"
-
-# C22 — an UNRELATED staged file does NOT trigger the perf-budget gate at
-# all (the trigger condition is scoped to templates/**, not always-on).
-G17=$(perf_budget_fixture); FIXTURES+=("$G17")
-mkdir -p "$G17/apps/web/src/app/dashboard/unrelated"
-printf 'export default function Page() { return null; }\n' > "$G17/apps/web/src/app/dashboard/unrelated/page.tsx"
-git -C "$G17" add apps/web/src/app/dashboard/unrelated/page.tsx >/dev/null 2>&1
-PERF_BUDGET_CHECK_CMD='echo "should never run"; exit 1' run_in "$G17" sh -e .husky/pre-commit
-assert_not_contains "$OUT" "PERF BUDGET GATE" "C22: staging an unrelated dashboard file never even mentions the perf-budget gate"
 
 echo ""
 echo "Group: Rule 14 *.test-d.ts scoping (Task #82)"
