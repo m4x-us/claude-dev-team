@@ -32,8 +32,9 @@ email       apps/web/src/app/dashboard/inbox
 scheduling  apps/web/src/app/dashboard/scheduling
             apps/web/src/components/scheduling
             apps/web/src/app/api/scheduling
-            packages/ordinatio-scheduling
-            packages/ordinatio-booking-widget
+            # The engine, API, staff screens and booking widget are the npm
+            # package @ordinatio/scheduling (repo m4x-us/ordinatio-scheduling):
+            # change them there, publish, then install the new version here.
             apps/worker/src/polling/calendar-sync-poller.ts
             apps/worker/src/polling/notification-poller.ts
             apps/worker/src/consumers/calendar-stream-consumer.ts
